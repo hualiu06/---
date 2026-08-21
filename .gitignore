@@ -1,0 +1,9 @@
+﻿.venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.pyc
+src/pixel_pet.egg-info/
+*-inspect*.png
+pet-preview.png

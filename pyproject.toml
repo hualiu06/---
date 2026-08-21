@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pixel-pet"
+version = "0.1.0"
+description = "A pixel-art desktop pet with an extensible library integration layer."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+  "PySide6>=6.8",
+  "httpx>=0.28",
+  "pydantic-settings>=2.7",
+  "platformdirs>=4.3",
+  "SQLAlchemy>=2.0",
+  "aiosqlite>=0.20",
+]
+
+[project.optional-dependencies]
+library-api = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.34",
+]
+dev = [
+  "pytest>=8.3",
+  "pytest-qt>=4.4",
+  "ruff>=0.9",
+  "mypy>=1.14",
+]
+
+[project.scripts]
+pixel-pet = "pixel_pet.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+pixel_pet = ["assets/sprites/*.png"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
