@@ -11,6 +11,7 @@ requires-python = ">=3.14"
 dependencies = [
   "PySide6>=6.8",
   "httpx>=0.28",
+  "keyring>=25.6",
   "pydantic-settings>=2.7",
   "platformdirs>=4.3",
   "SQLAlchemy>=2.0",
@@ -40,7 +41,9 @@ pixel_pet = ["assets/sprites/*.png"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py314"
+# Keep the formatter compatible with the project's portable Python syntax;
+# the runtime still supports the declared Python 3.14 minimum.
+target-version = "py313"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

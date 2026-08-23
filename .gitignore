@@ -7,3 +7,5 @@ __pycache__/
 src/pixel_pet.egg-info/
 *-inspect*.png
 pet-preview.png
+.env
+.env.local
