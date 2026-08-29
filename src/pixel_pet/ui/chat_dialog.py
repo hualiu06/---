@@ -11,10 +11,10 @@ from __future__ import annotations
 import html
 import re
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, cast
 
-from PySide6.QtCore import QEvent, QObject, Qt, QThread, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QFrame,
@@ -27,12 +27,27 @@ from PySide6.QtWidgets import (
 )
 
 from pixel_pet.ai.client import CancelledError
-from pixel_pet.ai.model import AiSettings, ChatMessage
+from pixel_pet.ai.model import AiSettings, ChatMessage, ChatResponse
 from pixel_pet.ai.openai_compatible import OpenAICompatibleClient
 from pixel_pet.ai.service import ChatService
 from pixel_pet.ai.settings import AiSettingsService
+from pixel_pet.ai.tools import (
+    INTERNAL_TOOLS_SYSTEM_PROMPT,
+    ToolCall,
+    ToolResult,
+    describe_tool_call,
+    tool_definitions,
+    tool_spec,
+    validate_tool_call,
+)
 from pixel_pet.config import settings as app_settings
-from pixel_pet.ui.pomodoro_dialog import PomodoroDialog, _button, _label
+from pixel_pet.ui.pomodoro_dialog import (
+    PomodoroDialog,
+    PomodoroPromptDialog,
+    _button,
+    _label,
+    position_dialog_near,
+)
 from pixel_pet.ui.pomodoro_style import POMODORO_STYLE
 
 CHAT_STYLE = (
@@ -135,11 +150,23 @@ QLabel#chatStatus[state="error"] {
 )
 
 _CODE_FENCE_RE = re.compile(r"```([^\n`]*)\n?(.*?)```", re.DOTALL)
-_DISPLAY_MATH_RE = re.compile(r"\$\$(.+?)\$\$|\\\[(.+?)\\\]", re.DOTALL)
-_INLINE_MATH_RE = re.compile(r"(?<!\\)\$(?!\s)(.+?)(?<!\s)(?<!\\)\$|\\\((.+?)\\\)")
 _INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_HEADING_RE = re.compile(r"^[ \t]{0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
+_ORDERED_LIST_RE = re.compile(r"^[ \t]{0,3}(\d+)[.)][ \t]+(.+)$")
+_UNORDERED_LIST_RE = re.compile(r"^[ \t]{0,3}[-+*][ \t]+(.+)$")
+_BOLD_RE = re.compile(r"(?<!\\)\*\*(?!\s)(.+?)(?<!\s)(?<!\\)\*\*")
 _LATEX_COMMAND_RE = re.compile(r"\\([A-Za-z]+)")
 _LATEX_SCRIPT_RE = re.compile(r"([_^])(?:\{([^{}]+)\}|([A-Za-z0-9]))")
+_MATH_ENV_RE = re.compile(
+    r"\\begin\{(equation\*?|align(?:at)?\*?|aligned|gather\*?|multline\*?|"
+    r"displaymath|math|cases|split|[pbvV]?matrix|array)\}"
+    r"(.*?)\\end\{\1\}",
+    re.DOTALL,
+)
+_BARE_LATEX_RE = re.compile(
+    r"\\(?:d?frac|tfrac|sqrt|sum|prod|int|lim|partial|nabla|"
+    r"alpha|beta|gamma|delta|theta|lambda|pi|sigma|omega)\b"
+)
 
 _LATEX_SYMBOLS = {
     "alpha": "α",
@@ -198,7 +225,12 @@ _LATEX_SYMBOLS = {
 }
 
 
-def _render_message_content(content: str, *, render_rich_math: bool = True) -> str:
+def _render_message_content(
+    content: str,
+    *,
+    render_rich_math: bool = True,
+    streaming: bool = False,
+) -> str:
     """Render safe lightweight Markdown plus readable LaTeX notation.
 
     QTextBrowser does not execute JavaScript, so browser-oriented MathJax or
@@ -232,20 +264,22 @@ def _render_message_content(content: str, *, render_rich_math: bool = True) -> s
 
     text = _CODE_FENCE_RE.sub(fenced_code, content)
 
-    def display_math(match: re.Match[str]) -> str:
-        expression = match.group(1) if match.group(1) is not None else match.group(2)
+    def math_fragment(expression: str, *, display: bool) -> str:
         if render_rich_math:
             rendered = _latex_to_html(expression.strip())
         else:
             rendered = html.escape(_latex_to_readable_math(expression.strip()))
+        if display:
+            return reserve(
+                '<div style="background-color:#211a1d;border-left:3px solid #74d3b5;'
+                'padding:8px 10px;margin:6px 0;text-align:center;white-space:pre-wrap;'
+                'font-family:\'Cambria Math\',\'STIX Two Math\',serif;font-size:15px;">'
+                f"{rendered}</div>"
+            )
         return reserve(
-            '<div style="background-color:#211a1d;border-left:3px solid #74d3b5;'
-            'padding:8px 10px;margin:6px 0;text-align:center;white-space:pre-wrap;'
-            'font-family:\'Cambria Math\',\'STIX Two Math\',serif;font-size:15px;">'
-            f"{rendered}</div>"
+            "<span style=\"color:#f5ded4;font-family:'Cambria Math',"
+            f"'STIX Two Math',serif;\">{rendered}</span>"
         )
-
-    text = _DISPLAY_MATH_RE.sub(display_math, text)
 
     def inline_code(match: re.Match[str]) -> str:
         code = html.escape(match.group(1))
@@ -256,37 +290,240 @@ def _render_message_content(content: str, *, render_rich_math: bool = True) -> s
         )
 
     text = _INLINE_CODE_RE.sub(inline_code, text)
+    text = _replace_math_delimiters(
+        text,
+        math_fragment,
+        hide_incomplete=streaming,
+    )
+    text = _MATH_ENV_RE.sub(
+        lambda match: math_fragment(match.group(2), display=True),
+        text,
+    )
+    if streaming:
+        text = _hide_incomplete_math_environment(text)
+    text = _replace_bare_latex_lines(text, math_fragment)
+    # Markdown uses a backslash to escape a literal dollar. Remove that
+    # escape only after formula scanning so currency is never misclassified.
+    text = text.replace("\\$", "$")
 
-    def inline_math(match: re.Match[str]) -> str:
-        expression = match.group(1) if match.group(1) is not None else match.group(2)
-        if render_rich_math:
-            rendered = _latex_to_html(expression.strip())
-        else:
-            rendered = html.escape(_latex_to_readable_math(expression.strip()))
-        return reserve(
-            "<span style=\"color:#f5ded4;font-family:'Cambria Math',"
-            f"'STIX Two Math',serif;\">{rendered}</span>"
-        )
-
-    text = _INLINE_MATH_RE.sub(inline_math, text)
-    safe = html.escape(text).replace("\n", "<br/>")
+    safe = _render_markdown_blocks(text)
     for key, fragment in placeholders.items():
         safe = safe.replace(html.escape(key), fragment)
     return safe
 
 
+def _replace_math_delimiters(
+    text: str,
+    render: Callable[..., str],
+    *,
+    hide_incomplete: bool = False,
+) -> str:
+    r"""Replace complete math delimiter pairs while tolerating spaces/newlines.
+
+    A scanner is used instead of one strict regex because model output varies
+    between ``$x$``, ``$ x $``, multi-line ``\(...\)`` and display forms.
+    Escaped dollar signs stay literal, and an unfinished streaming suffix is
+    left untouched until its closing delimiter arrives.
+    """
+
+    output: list[str] = []
+    index = 0
+    delimiters = (
+        ("$$", "$$", True),
+        ("＄＄", "＄＄", True),
+        ("\\\\[", "\\\\]", True),
+        ("\\\\(", "\\\\)", False),
+        ("\\[", "\\]", True),
+        ("\\(", "\\)", False),
+    )
+    while index < len(text):
+        matched = False
+        for opening, closing, display in delimiters:
+            if not text.startswith(opening, index):
+                continue
+            end = text.find(closing, index + len(opening))
+            if end < 0:
+                if hide_incomplete:
+                    output.append("…")
+                    return "".join(output)
+                continue
+            expression = text[index + len(opening) : end]
+            if expression.strip():
+                output.append(render(expression, display=display))
+                index = end + len(closing)
+                matched = True
+                break
+        if matched:
+            continue
+
+        if text[index] in ("$", "＄") and not _is_escaped(text, index):
+            dollar = text[index]
+            end = _find_unescaped(text, dollar, index + 1)
+            # ``$$`` is a display opener. If it is currently incomplete, keep
+            # it literal instead of treating the second dollar as inline math.
+            display_dollar = dollar * 2
+            if text.startswith(display_dollar, index) and not text.startswith(
+                display_dollar, max(end, 0)
+            ):
+                if hide_incomplete:
+                    output.append("…")
+                    return "".join(output)
+                output.append(display_dollar)
+                index += 2
+                continue
+            if end >= 0:
+                expression = text[index + 1 : end]
+                if expression.strip():
+                    output.append(render(expression, display=False))
+                    index = end + 1
+                    continue
+            elif hide_incomplete:
+                output.append("…")
+                return "".join(output)
+
+        output.append(text[index])
+        index += 1
+    return "".join(output)
+
+
+def _replace_bare_latex_lines(text: str, render: Callable[..., str]) -> str:
+    """Render standalone LaTeX commands even when a model omits delimiters."""
+
+    lines: list[str] = []
+    for line in text.split("\n"):
+        segments = re.split(r"(\x00CHAT\d+\x00)", line)
+        rendered_segments: list[str] = []
+        for segment in segments:
+            if not segment or re.fullmatch(r"\x00CHAT\d+\x00", segment):
+                rendered_segments.append(segment)
+                continue
+            match = _BARE_LATEX_RE.search(segment)
+            if match is None:
+                rendered_segments.append(segment)
+                continue
+            prefix = segment[: match.start()]
+            expression = segment[match.start() :]
+            rendered_segments.append(
+                prefix + render(expression, display=not prefix.strip())
+            )
+        lines.append("".join(rendered_segments))
+    return "\n".join(lines)
+
+
+def _is_escaped(text: str, index: int) -> bool:
+    backslashes = 0
+    cursor = index - 1
+    while cursor >= 0 and text[cursor] == "\\":
+        backslashes += 1
+        cursor -= 1
+    return bool(backslashes % 2)
+
+
+def _find_unescaped(text: str, token: str, start: int) -> int:
+    index = text.find(token, start)
+    while index >= 0 and _is_escaped(text, index):
+        index = text.find(token, index + len(token))
+    return index
+
+
+def _hide_incomplete_math_environment(text: str) -> str:
+    starts = list(re.finditer(r"\\begin\{([A-Za-z*]+)\}", text))
+    if not starts:
+        return text
+    last = starts[-1]
+    environment = last.group(1)
+    if f"\\end{{{environment}}}" not in text[last.end() :]:
+        return text[: last.start()] + "…"
+    return text
+
+
+def _render_inline_markdown(text: str) -> str:
+    """Escape one line and render the small inline subset used by chat."""
+
+    fragments: list[str] = []
+    position = 0
+    for match in _BOLD_RE.finditer(text):
+        fragments.append(html.escape(text[position : match.start()]))
+        fragments.append(
+            '<strong style="color:#fff3e8;font-weight:700;">'
+            f"{html.escape(match.group(1))}</strong>"
+        )
+        position = match.end()
+    fragments.append(html.escape(text[position:]))
+    return "".join(fragments)
+
+
+def _render_markdown_blocks(text: str) -> str:
+    """Render safe headings and flat lists without disturbing placeholders."""
+
+    rendered: list[str] = []
+    list_kind: str | None = None
+    list_items: list[str] = []
+    list_start = 1
+    expected_number = 1
+
+    def flush_list() -> None:
+        nonlocal list_kind, list_items
+        if list_kind is None:
+            return
+        start = f' start="{list_start}"' if list_kind == "ol" and list_start != 1 else ""
+        items = "".join(f"<li>{item}</li>" for item in list_items)
+        rendered.append(
+            f'<{list_kind}{start} style="margin-top:4px;margin-bottom:4px;'
+            f'margin-left:22px;">{items}</{list_kind}>'
+        )
+        list_kind = None
+        list_items = []
+
+    for line in text.split("\n"):
+        heading = _HEADING_RE.fullmatch(line)
+        ordered = _ORDERED_LIST_RE.fullmatch(line)
+        unordered = _UNORDERED_LIST_RE.fullmatch(line)
+
+        if heading is not None:
+            flush_list()
+            level = len(heading.group(1))
+            size = (21, 19, 17, 15, 14, 13)[level - 1]
+            rendered.append(
+                f'<h{level} style="color:#fff3e8;font-size:{size}px;'
+                f'margin-top:8px;margin-bottom:4px;">'
+                f"{_render_inline_markdown(heading.group(2))}</h{level}>"
+            )
+            continue
+
+        if ordered is not None:
+            number = int(ordered.group(1))
+            if list_kind != "ol" or (list_items and number != expected_number):
+                flush_list()
+                list_kind = "ol"
+                list_start = number
+            list_items.append(_render_inline_markdown(ordered.group(2)))
+            expected_number = number + 1
+            continue
+
+        if unordered is not None:
+            if list_kind != "ul":
+                flush_list()
+                list_kind = "ul"
+            list_items.append(_render_inline_markdown(unordered.group(1)))
+            continue
+
+        flush_list()
+        rendered.append("<br/>" if not line else f"{_render_inline_markdown(line)}<br/>")
+
+    flush_list()
+    if rendered and rendered[-1].endswith("<br/>"):
+        rendered[-1] = rendered[-1][:-5]
+    return "".join(rendered)
+
+
 def _latex_to_readable_math(expression: str) -> str:
     """Convert a useful, dependency-free subset of LaTeX to readable text."""
 
-    result = expression
-    previous = None
-    fraction_re = re.compile(r"\\(?:d?frac)\{([^{}]+)\}\{([^{}]+)\}")
-    while previous != result:
-        previous = result
-        result = fraction_re.sub(r"(\1)/(\2)", result)
-        result = re.sub(r"\\sqrt\{([^{}]+)\}", r"√(\1)", result)
+    result = _replace_latex_groups(expression)
 
-    result = re.sub(r"\\(?:text|mathrm|mathbf|mathit)\{([^{}]*)\}", r"\1", result)
+    result = re.sub(r"\\(?:begin|end)\{[^{}]+\}", "", result)
+    result = re.sub(r"\\(?:text|mathrm|mathbf|mathit|operatorname)\{([^{}]*)\}", r"\1", result)
     result = _LATEX_SCRIPT_RE.sub(
         lambda match: ("^" if match.group(1) == "^" else "_")
         + (match.group(2) or match.group(3)),
@@ -298,8 +535,61 @@ def _latex_to_readable_math(expression: str) -> str:
     )
     result = result.replace("\\,", " ").replace("\\;", " ").replace("\\!", "")
     result = result.replace("\\{", "{").replace("\\}", "}")
+    result = result.replace("\\left", "").replace("\\right", "")
+    result = result.replace("&", " ").replace("\\\\", "\n")
     result = re.sub(r"\s+", " ", result)
     return result.strip()
+
+
+def _replace_latex_groups(expression: str) -> str:
+    """Replace frac/sqrt commands using balanced braces, including nesting."""
+
+    result = expression
+    for _ in range(64):
+        command_match = re.search(r"\\(?:d?frac|tfrac|sqrt)\b", result)
+        if command_match is None:
+            break
+        command = command_match.group(0)
+        cursor = command_match.end()
+        while cursor < len(result) and result[cursor].isspace():
+            cursor += 1
+        first = _balanced_group(result, cursor)
+        if first is None:
+            # Preserve unsupported/incomplete input rather than silently
+            # deleting it; it remains readable as a fallback.
+            break
+        first_value, after_first = first
+        if command.endswith("sqrt"):
+            replacement = f"√({_replace_latex_groups(first_value)})"
+            end = after_first
+        else:
+            cursor = after_first
+            while cursor < len(result) and result[cursor].isspace():
+                cursor += 1
+            second = _balanced_group(result, cursor)
+            if second is None:
+                break
+            second_value, end = second
+            replacement = (
+                f"({_replace_latex_groups(first_value)})/"
+                f"({_replace_latex_groups(second_value)})"
+            )
+        result = result[: command_match.start()] + replacement + result[end:]
+    return result
+
+
+def _balanced_group(text: str, start: int) -> tuple[str, int] | None:
+    if start >= len(text) or text[start] != "{":
+        return None
+    depth = 0
+    for index in range(start, len(text)):
+        if text[index] == "{" and not _is_escaped(text, index):
+            depth += 1
+        elif text[index] == "}" and not _is_escaped(text, index):
+            depth -= 1
+            if depth == 0:
+                return text[start + 1 : index], index + 1
+    return None
 
 
 def _latex_to_html(expression: str) -> str:
@@ -320,7 +610,7 @@ class ChatWorker(QObject):
     """Execute one streaming completion in a worker thread."""
 
     delta = Signal(str)
-    finished = Signal(str)
+    finished = Signal(object)
     failed = Signal(object)
     cancelled = Signal()
 
@@ -329,31 +619,42 @@ class ChatWorker(QObject):
         service: ChatService | Any,
         messages: Sequence[ChatMessage],
         cancel_event: threading.Event,
+        *,
+        tools: Sequence[dict[str, Any]] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._service = service
         self._messages = list(messages)
         self._cancel_event = cancel_event
+        self._tools = list(tools or ())
 
     @Slot()
     def run(self) -> None:
         try:
-            complete = self._service.complete
-            try:
-                response = complete(
+            complete_response = getattr(self._service, "complete_response", None)
+            if callable(complete_response) and self._tools:
+                response = complete_response(
                     self._messages,
+                    tools=self._tools,
                     on_delta=self.delta.emit,
                     cancel_event=self._cancel_event,
                 )
-            except TypeError:
-                # Keep the dialog usable with tiny fake services in tests and
-                # integrations that implement only ``complete(messages)``.
-                response = complete(self._messages)
+            else:
+                complete = self._service.complete
+                try:
+                    content = complete(
+                        self._messages,
+                        on_delta=self.delta.emit,
+                        cancel_event=self._cancel_event,
+                    )
+                except TypeError:
+                    content = complete(self._messages)
+                response = ChatResponse(str(content or ""))
             if self._cancel_event.is_set():
                 self.cancelled.emit()
             else:
-                self.finished.emit(str(response or ""))
+                self.finished.emit(response)
         except CancelledError:
             self.cancelled.emit()
         except Exception as exc:  # noqa: BLE001 - forwarded to the UI safely
@@ -371,6 +672,7 @@ class ChatDialog(PomodoroDialog):
     response_received = Signal(str)
     generation_started = Signal()
     generation_finished = Signal()
+    tool_executed = Signal(str, bool)
 
     def __init__(
         self,
@@ -381,6 +683,8 @@ class ChatDialog(PomodoroDialog):
         settings_service: AiSettingsService | None = None,
         client: Any | None = None,
         chat_client: Any | None = None,
+        pet_name: str = "小红马",
+        tool_executor: Callable[[ToolCall], ToolResult] | None = None,
     ) -> None:
         if isinstance(chat_service, QWidget) and parent is None:
             parent = chat_service
@@ -399,7 +703,8 @@ class ChatDialog(PomodoroDialog):
             actual_client = client or OpenAICompatibleClient()
             chat_service = ChatService(actual_settings, actual_client)
 
-        super().__init__(parent, title="和小红马聊天", minimum_width=500)
+        self.pet_name = pet_name.strip()[:20] or "小红马"
+        super().__init__(parent, title=f"和{self.pet_name}聊天", minimum_width=500)
         self.setStyleSheet(CHAT_STYLE)
         self.chat_service: ChatService | Any = chat_service
         self.service = self.chat_service
@@ -410,6 +715,12 @@ class ChatDialog(PomodoroDialog):
         self._cancel_event: threading.Event | None = None
         self._is_generating = False
         self._closing = False
+        self._tool_executor = tool_executor
+        self._pending_messages: list[ChatMessage] = []
+        self._pending_tool_calls: tuple[ToolCall, ...] = ()
+        self._tool_flow_cancelled = False
+        self._tool_rounds = 0
+        self._max_tool_rounds = 4
 
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 22, 22, 20)
@@ -418,7 +729,7 @@ class ChatDialog(PomodoroDialog):
             self.hero(
                 "chat",
                 "CLOUD CHAT",
-                "和小红马聊聊",
+                f"和{self.pet_name}聊聊",
                 "使用你在 AI 设置中选择的云端模型。对话内容只在发送时上传。",
             )
         )
@@ -434,7 +745,7 @@ class ChatDialog(PomodoroDialog):
         self.settings_button = QPushButton("⚙")
         self.settings_button.setObjectName("chatSettingsButton")
         self.settings_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.settings_button.setToolTip("打开 AI 设置")
+        self.settings_button.setToolTip("打开设置")
         self.settings_button.clicked.connect(self._request_settings)
         toolbar.addWidget(self.settings_button)
         root.addWidget(toolbar_card)
@@ -471,7 +782,9 @@ class ChatDialog(PomodoroDialog):
 
         action_row = QHBoxLayout()
         action_row.setSpacing(8)
-        self.helper_label = _label("首版聊天不会自动读取便签、待办或番茄钟数据。", "helperText")
+        self.helper_label = _label(
+            "可打开番茄钟、便签和待办；写入或启动前会请求确认。", "helperText"
+        )
         action_row.addWidget(self.helper_label, 1)
         self.send_button = _button("发送", "chatActionButton")
         self.send_button.setProperty("state", "send")
@@ -500,6 +813,14 @@ class ChatDialog(PomodoroDialog):
         """Compatibility alias for callers that use ``messages``."""
 
         return self.history
+
+    def set_pet_name(self, name: str) -> None:
+        normalized = name.strip()[:20]
+        if not normalized or normalized == self.pet_name:
+            return
+        self.pet_name = normalized
+        self.setWindowTitle(f"和{normalized}聊天")
+        self._render_history()
 
     def refresh_connection_status(self) -> None:
         try:
@@ -535,9 +856,22 @@ class ChatDialog(PomodoroDialog):
         self._assistant_buffer = ""
         self._render_history()
 
-        messages = self._bounded_history()
+        self._pending_messages = self._bounded_history()
+        if self._tool_executor is not None:
+            self._pending_messages.insert(0, ChatMessage("system", INTERNAL_TOOLS_SYSTEM_PROMPT))
+        self._tool_rounds = 0
+        self._tool_flow_cancelled = False
+        self._start_worker(self._pending_messages)
+
+    def _start_worker(self, messages: Sequence[ChatMessage]) -> None:
         cancel_event = threading.Event()
-        worker = ChatWorker(self.chat_service, messages, cancel_event)
+        enabled_tools = tool_definitions() if self._tool_executor is not None else ()
+        worker = ChatWorker(
+            self.chat_service,
+            messages,
+            cancel_event,
+            tools=enabled_tools,
+        )
         thread = QThread(self)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -567,6 +901,8 @@ class ChatDialog(PomodoroDialog):
             self.send_message()
 
     def stop_generation(self) -> None:
+        self._tool_flow_cancelled = True
+        self._pending_tool_calls = ()
         if self._cancel_event is not None:
             self._cancel_event.set()
             cancel = getattr(self.chat_service, "cancel", None)
@@ -623,10 +959,23 @@ class ChatDialog(PomodoroDialog):
         self._assistant_buffer += delta
         self._render_history()
 
-    @Slot(str)
-    def _on_finished(self, response: str) -> None:
-        if response and not self._assistant_buffer:
-            self._assistant_buffer = response
+    @Slot(object)
+    def _on_finished(self, response: object) -> None:
+        parsed = response if isinstance(response, ChatResponse) else ChatResponse(str(response or ""))
+        if parsed.content and not self._assistant_buffer:
+            self._assistant_buffer = parsed.content
+        if parsed.tool_calls:
+            if self._assistant_buffer:
+                self._history.append(ChatMessage("assistant", self._assistant_buffer))
+                self.response_received.emit(self._assistant_buffer)
+            self._assistant_buffer = ""
+            self._render_history()
+            self._pending_messages.append(
+                ChatMessage("assistant", parsed.content, tool_calls=parsed.tool_calls)
+            )
+            self._set_status("AI 请求使用桌面宠物功能…")
+            self._pending_tool_calls = parsed.tool_calls
+            return
         if self._assistant_buffer:
             self._history.append(ChatMessage("assistant", self._assistant_buffer))
             self.response_received.emit(self._assistant_buffer)
@@ -634,6 +983,73 @@ class ChatDialog(PomodoroDialog):
         self._render_history()
         self._set_generating(False)
         self.refresh_connection_status()
+        self.generation_finished.emit()
+
+    def _handle_tool_calls(self, calls: Sequence[ToolCall]) -> None:
+        if self._closing or self._tool_flow_cancelled:
+            self._finish_cancelled_tool_flow()
+            return
+        if self._tool_rounds >= self._max_tool_rounds:
+            self._fail_tool_flow("AI 连续调用内部功能次数过多，本次操作已停止。")
+            return
+        self._tool_rounds += 1
+        for raw_call in calls:
+            try:
+                call = validate_tool_call(raw_call)
+                spec = tool_spec(call.name)
+                if spec is None:
+                    raise ValueError(f"不支持的内部功能：{call.name}")
+                if spec.requires_confirmation and not self._confirm_tool_call(call):
+                    result = ToolResult(False, "用户取消了这项操作")
+                else:
+                    result = self._execute_tool_call(call)
+            except Exception as exc:  # noqa: BLE001 - model input and app boundary
+                result = ToolResult(False, str(exc) or "内部功能执行失败")
+            self._pending_messages.append(
+                ChatMessage("tool", result.to_content(), tool_call_id=raw_call.id)
+            )
+            self.tool_executed.emit(raw_call.name, result.ok)
+        if self._closing or self._tool_flow_cancelled:
+            self._finish_cancelled_tool_flow()
+            return
+        self._assistant_buffer = ""
+        self._set_status("操作结果已返回给 AI，正在生成回复…")
+        self._start_worker(self._pending_messages)
+
+    def _execute_tool_call(self, call: ToolCall) -> ToolResult:
+        if self._tool_executor is None:
+            return ToolResult(False, "应用没有提供内部功能执行器")
+        result = self._tool_executor(call)
+        if not isinstance(result, ToolResult):
+            raise TypeError("内部功能返回了无效结果")
+        return result
+
+    def _confirm_tool_call(self, call: ToolCall) -> bool:
+        title, detail = describe_tool_call(call)
+        dialog = PomodoroPromptDialog(
+            self,
+            window_title="确认 AI 操作",
+            icon="warning",
+            eyebrow="AI ACTION",
+            title=f"允许 AI {title}吗？",
+            message="确认后才会修改本地数据或启动计时。",
+            detail=detail,
+            primary_text="允许",
+            secondary_text="取消",
+        )
+        position_dialog_near(dialog, self)
+        return dialog.exec() == dialog.DialogCode.Accepted
+
+    def _fail_tool_flow(self, message: str) -> None:
+        self._set_generating(False)
+        self._assistant_buffer = ""
+        self._set_status(message, error=True)
+        self.generation_finished.emit()
+
+    def _finish_cancelled_tool_flow(self) -> None:
+        self._set_generating(False)
+        self._assistant_buffer = ""
+        self._set_status("已停止生成。")
         self.generation_finished.emit()
 
     @Slot(object)
@@ -657,6 +1073,10 @@ class ChatDialog(PomodoroDialog):
         self._thread = None
         self._worker = None
         self._cancel_event = None
+        if self._pending_tool_calls:
+            calls = self._pending_tool_calls
+            self._pending_tool_calls = ()
+            QTimer.singleShot(0, lambda: self._handle_tool_calls(calls))
 
     def _set_generating(self, active: bool) -> None:
         self._is_generating = active
@@ -691,17 +1111,26 @@ class ChatDialog(PomodoroDialog):
         for message in self._history:
             blocks.append(self._message_html(message.role, message.content))
         if self._assistant_buffer:
-            blocks.append(self._message_html("assistant", self._assistant_buffer))
+            blocks.append(
+                self._message_html(
+                    "assistant",
+                    self._assistant_buffer,
+                    streaming=True,
+                )
+            )
         self.messages_view.setHtml("<br/>".join(blocks))
         scrollbar = self.messages_view.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())
 
-    @staticmethod
-    def _message_html(role: str, content: str) -> str:
-        label = "你" if role == "user" else "小红马"
+    def _message_html(self, role: str, content: str, *, streaming: bool = False) -> str:
+        label = "你" if role == "user" else self.pet_name
         color = "#ff8069" if role == "user" else "#74d3b5"
-        safe = _render_message_content(content, render_rich_math=role != "user")
-        return f'<p><b style="color:{color};">{label}</b><br/>{safe}</p>'
+        safe = _render_message_content(
+            content,
+            render_rich_math=role != "user",
+            streaming=streaming,
+        )
+        return f'<div><b style="color:{color};">{label}</b><br/>{safe}</div>'
 
     @staticmethod
     def _safe_error(error: object) -> str:

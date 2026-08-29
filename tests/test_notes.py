@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -14,6 +15,9 @@ def test_note_json_repository_round_trip_and_upsert(tmp_path) -> None:
     note = Note.create("准备演示", title="黑客松", now=timestamp)
 
     repository.save(note)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["version"] == 1
+    assert len(payload["notes"]) == 1
     loaded = repository.get(note.id)
     assert loaded == note
 

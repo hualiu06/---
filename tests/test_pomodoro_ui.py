@@ -6,6 +6,7 @@ from PySide6.QtWidgets import QFrame, QPushButton
 from pixel_pet.pomodoro.model import PomodoroPhase, PomodoroStatus
 from pixel_pet.pomodoro.repository import PomodoroRecord
 from pixel_pet.ui.pomodoro_dialog import (
+    PetRenameDialog,
     PomodoroHistoryDialog,
     PomodoroPromptDialog,
     PomodoroSetupDialog,
@@ -78,3 +79,15 @@ def test_dangerous_prompt_defaults_to_continue(qtbot) -> None:
     )
 
     assert continue_button.isDefault()
+
+
+def test_pet_rename_dialog_trims_and_requires_name(qtbot) -> None:
+    dialog = PetRenameDialog("小红马")
+    qtbot.addWidget(dialog)
+
+    dialog.name_input.setText("  赤兔  ")
+    assert dialog.pet_name == "赤兔"
+    assert dialog.save_button.isEnabled()
+
+    dialog.name_input.clear()
+    assert not dialog.save_button.isEnabled()

@@ -86,7 +86,7 @@ QLabel#phaseBadge[phase="paused"] {
     background-color: #e9b44c;
 }
 
-QLineEdit, QSpinBox {
+QLineEdit, QSpinBox, QDoubleSpinBox {
     min-height: 24px;
     padding: 8px 10px;
     color: #fff3e8;
@@ -96,13 +96,14 @@ QLineEdit, QSpinBox {
     selection-background-color: #bd4635;
 }
 
-QLineEdit:focus, QSpinBox:focus {
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {
     background-color: #282024;
     border: 2px solid #e85f4a;
     padding: 7px 9px;
 }
 
-QSpinBox::up-button, QSpinBox::down-button {
+QSpinBox::up-button, QSpinBox::down-button,
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {
     width: 22px;
     border: none;
     background: transparent;

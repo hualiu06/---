@@ -32,12 +32,17 @@ dev = [
 
 [project.scripts]
 pixel-pet = "pixel_pet.__main__:main"
+pixel-pet-backend = "pixel_pet.backend.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-pixel_pet = ["assets/sprites/*.png"]
+pixel_pet = [
+  "assets/sprites/*.png",
+  "assets/animations/*.json",
+  "assets/sprites_backup/*.png",
+]
 
 [tool.ruff]
 line-length = 100

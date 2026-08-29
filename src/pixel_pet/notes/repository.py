@@ -97,7 +97,10 @@ class JsonNoteRepository:
 
     def _write_all(self, notes: builtins.list[Note]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        payload = [self._serialize(note) for note in notes]
+        payload = {
+            "version": 1,
+            "notes": [self._serialize(note) for note in notes],
+        }
         temporary_path = self._path.with_suffix(f"{self._path.suffix}.tmp")
         temporary_path.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2),

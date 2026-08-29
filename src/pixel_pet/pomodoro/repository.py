@@ -34,7 +34,10 @@ class JsonPomodoroRepository:
         records.append(record)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         temporary_path = self._path.with_suffix(f"{self._path.suffix}.tmp")
-        payload = [self._serialize(item) for item in records]
+        payload = {
+            "version": 1,
+            "records": [self._serialize(item) for item in records],
+        }
         temporary_path.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
         )
@@ -46,8 +49,23 @@ class JsonPomodoroRepository:
     def _read_all(self) -> list[PomodoroRecord]:
         if not self._path.exists():
             return []
-        payload = json.loads(self._path.read_text(encoding="utf-8"))
-        return [self._deserialize(item) for item in payload]
+        try:
+            payload = json.loads(self._path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return []
+        if isinstance(payload, dict):
+            payload = payload.get("records", [])
+        if not isinstance(payload, list):
+            return []
+        records: list[PomodoroRecord] = []
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            try:
+                records.append(self._deserialize(item))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return records
 
     @staticmethod
     def _serialize(record: PomodoroRecord) -> dict[str, object]:

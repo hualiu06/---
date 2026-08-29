@@ -2,9 +2,9 @@
 
 import threading
 from collections.abc import Callable, Sequence
-from typing import Protocol
+from typing import Any, Protocol
 
-from .model import AiSettings, ChatMessage
+from .model import AiSettings, ChatMessage, ChatResponse
 
 
 class ChatClientError(RuntimeError):
@@ -36,6 +36,17 @@ class CancelledError(ChatClientError):
 
 
 class ChatClient(Protocol):
+    def complete_response(
+        self,
+        messages: Sequence[ChatMessage],
+        settings: AiSettings,
+        *,
+        api_key: str | None = None,
+        tools: Sequence[dict[str, Any]] | None = None,
+        on_delta: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> ChatResponse: ...
+
     def chat(
         self,
         messages: Sequence[ChatMessage],

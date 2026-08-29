@@ -17,7 +17,8 @@ from .client import (
     RequestError,
     ServerError,
 )
-from .model import AiSettings, ChatMessage
+from .model import AiSettings, ChatMessage, ChatResponse
+from .tools import ToolCall
 
 
 class OpenAICompatibleClient:
@@ -86,6 +87,24 @@ class OpenAICompatibleClient:
         on_delta: Callable[[str], None] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> str:
+        return self.complete_response(
+            messages,
+            settings,
+            api_key=api_key,
+            on_delta=on_delta,
+            cancel_event=cancel_event,
+        ).content
+
+    def complete_response(
+        self,
+        messages: Sequence[ChatMessage],
+        settings: AiSettings,
+        *,
+        api_key: str | None = None,
+        tools: Sequence[dict[str, Any]] | None = None,
+        on_delta: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> ChatResponse:
         if not api_key or not api_key.strip():
             raise ConfigurationError("请先在 AI 设置中配置 API Key")
         if cancel_event and cancel_event.is_set():
@@ -98,6 +117,9 @@ class OpenAICompatibleClient:
             "temperature": settings.temperature,
             "stream": on_delta is not None,
         }
+        if tools:
+            payload["tools"] = list(tools)
+            payload["tool_choice"] = "auto"
         headers = {"Authorization": f"Bearer {api_key.strip()}", "Content-Type": "application/json"}
         try:
             if payload["stream"]:
@@ -116,7 +138,11 @@ class OpenAICompatibleClient:
         self._raise_for_status(response, api_key=api_key)
         try:
             data = response.json()
-            return str(data["choices"][0]["message"]["content"])
+            message = data["choices"][0]["message"]
+            return ChatResponse(
+                str(message.get("content") or ""),
+                self._parse_tool_calls(message.get("tool_calls", [])),
+            )
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise RequestError("AI 服务返回了无法识别的响应") from exc
 
@@ -130,8 +156,9 @@ class OpenAICompatibleClient:
         settings: AiSettings,
         on_delta: Callable[[str], None] | None,
         cancel_event: threading.Event | None,
-    ) -> str:
+    ) -> ChatResponse:
         chunks: list[str] = []
+        tool_chunks: dict[int, dict[str, str]] = {}
         try:
             for attempt in range(self._max_retries + 1):
                 if cancel_event and cancel_event.is_set():
@@ -161,13 +188,19 @@ class OpenAICompatibleClient:
                                 break
                             try:
                                 event = json.loads(data)
-                                delta = event.get("choices", [{}])[0].get("delta", {}).get("content")
+                                event_delta = event.get("choices", [{}])[0].get("delta", {})
+                                if not isinstance(event_delta, dict):
+                                    continue
+                                delta = event_delta.get("content")
+                                raw_tool_calls = event_delta.get("tool_calls", [])
                             except (ValueError, TypeError, KeyError, IndexError):
                                 continue
                             if isinstance(delta, str) and delta:
                                 chunks.append(delta)
                                 if on_delta:
                                     on_delta(delta)
+                            if isinstance(raw_tool_calls, list):
+                                self._merge_streamed_tool_calls(tool_chunks, raw_tool_calls)
                         break
                     finally:
                         with self._active_lock:
@@ -182,7 +215,61 @@ class OpenAICompatibleClient:
             if cancel_event and cancel_event.is_set():
                 raise CancelledError("请求已取消") from exc
             raise RequestError("无法连接 AI 服务") from exc
-        return "".join(chunks)
+        return ChatResponse("".join(chunks), self._tool_calls_from_chunks(tool_chunks))
+
+    @staticmethod
+    def _parse_tool_calls(raw_calls: Any) -> tuple[ToolCall, ...]:
+        if not isinstance(raw_calls, list):
+            return ()
+        parsed: list[ToolCall] = []
+        for index, raw_call in enumerate(raw_calls):
+            if not isinstance(raw_call, dict):
+                continue
+            function = raw_call.get("function", {})
+            if not isinstance(function, dict):
+                continue
+            name = str(function.get("name", "")).strip()
+            call_id = str(raw_call.get("id") or f"tool_call_{index}").strip()
+            try:
+                arguments = json.loads(str(function.get("arguments") or "{}"))
+            except (TypeError, ValueError) as exc:
+                raise RequestError(f"AI 返回的工具 {name or index} 参数不是有效 JSON") from exc
+            if not name or not isinstance(arguments, dict):
+                raise RequestError("AI 返回了无法识别的工具调用")
+            parsed.append(ToolCall(call_id, name, arguments))
+        return tuple(parsed)
+
+    @staticmethod
+    def _merge_streamed_tool_calls(
+        chunks: dict[int, dict[str, str]], raw_calls: list[Any]
+    ) -> None:
+        for fallback_index, raw_call in enumerate(raw_calls):
+            if not isinstance(raw_call, dict):
+                continue
+            raw_index = raw_call.get("index", fallback_index)
+            index = raw_index if isinstance(raw_index, int) else fallback_index
+            entry = chunks.setdefault(index, {"id": "", "name": "", "arguments": ""})
+            if raw_call.get("id"):
+                entry["id"] += str(raw_call["id"])
+            function = raw_call.get("function", {})
+            if isinstance(function, dict):
+                if function.get("name"):
+                    entry["name"] += str(function["name"])
+                if function.get("arguments"):
+                    entry["arguments"] += str(function["arguments"])
+
+    @classmethod
+    def _tool_calls_from_chunks(
+        cls, chunks: dict[int, dict[str, str]]
+    ) -> tuple[ToolCall, ...]:
+        raw_calls = [
+            {
+                "id": value["id"] or f"tool_call_{index}",
+                "function": {"name": value["name"], "arguments": value["arguments"] or "{}"},
+            }
+            for index, value in sorted(chunks.items())
+        ]
+        return cls._parse_tool_calls(raw_calls)
 
     def _post_with_retries(
         self,
@@ -260,6 +347,12 @@ class OpenAICompatibleClient:
             detail = detail.replace(api_key, "[redacted]")
             if api_key.startswith("Bearer "):
                 detail = detail.replace(api_key.removeprefix("Bearer "), "[redacted]")
+        if status == 400 and any(
+            keyword in detail.lower() for keyword in ("tool", "function", "unsupported")
+        ):
+            raise ConfigurationError(
+                "当前模型或服务不支持工具调用，请在 AI 设置中换用支持 function calling 的模型"
+            )
         raise ChatClientError(f"AI 请求失败（{status}）{': ' + detail if detail else ''}")
 
 

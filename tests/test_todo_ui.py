@@ -1,5 +1,5 @@
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QLabel, QPushButton
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from pixel_pet.todo.model import TodoItem
 from pixel_pet.ui.todo_dialog import TodoDialog
@@ -40,7 +40,27 @@ def test_todo_checkbox_click_marks_item_completed(qtbot) -> None:
     qtbot.addWidget(dialog)
     dialog.show()
 
-    qtbot.mouseClick(dialog._rows["one"].checkbox, Qt.MouseButton.LeftButton)
+    original_row = dialog._rows["one"]
+    qtbot.mouseClick(original_row.checkbox, Qt.MouseButton.LeftButton)
 
     assert dialog.items()[0].completed
+    assert dialog._rows["one"] is original_row
     assert dialog._rows["one"].checkbox.isChecked()
+    assert dialog._rows["one"].property("completed") == "true"
+
+
+def test_todo_content_frame_stays_stable_when_filter_becomes_empty(qtbot) -> None:
+    dialog = TodoDialog([TodoItem("one", "第一项")])
+    dialog.set_filter("pending")
+    qtbot.addWidget(dialog)
+    dialog.show()
+    QApplication.processEvents()
+    original_dialog_size = dialog.size()
+    original_card_size = dialog.todo_list_card.size()
+
+    qtbot.mouseClick(dialog._rows["one"].checkbox, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+
+    assert dialog._content_stack.currentWidget() is dialog.empty_card
+    assert dialog.size() == original_dialog_size
+    assert dialog.todo_list_card.size() == original_card_size

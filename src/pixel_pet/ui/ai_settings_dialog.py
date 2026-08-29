@@ -19,6 +19,7 @@ from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
@@ -115,6 +116,28 @@ QCheckBox#enabledCheck::indicator:checked {
 QScrollArea#settingsScroll {
     background: transparent;
     border: none;
+}
+
+QComboBox {
+    min-height: 24px;
+    padding: 8px 10px;
+    color: #fff3e8;
+    background-color: rgba(36, 29, 32, 232);
+    border: 1px solid #58474c;
+    border-radius: 8px;
+}
+
+QComboBox:focus {
+    background-color: #282024;
+    border: 2px solid #e85f4a;
+    padding: 7px 9px;
+}
+
+QComboBox QAbstractItemView {
+    color: #fff3e8;
+    background-color: #2c2327;
+    border: 1px solid #58474c;
+    selection-background-color: #74342f;
 }
 """
 )
@@ -231,7 +254,7 @@ class SettingsScrollPanel(QFrame):
 
 
 class AiSettingsDialog(PomodoroDialog):
-    """Edit cloud-model settings in the same transparent shell as Pomodoro.
+    """Edit pet preferences and cloud-model settings in one surface.
 
     ``settings_service`` can be supplied positionally or by keyword.  For
     integration tests a lightweight fake implementing ``load/save`` and key
@@ -244,6 +267,7 @@ class AiSettingsDialog(PomodoroDialog):
     test_succeeded = Signal(str)
     test_failed = Signal(str)
     key_cleared = Signal()
+    pet_settings_saved = Signal(str, float)
 
     def __init__(
         self,
@@ -252,6 +276,9 @@ class AiSettingsDialog(PomodoroDialog):
         *,
         service: AiSettingsService | None = None,
         chat_service: ChatService | Any | None = None,
+        pet_name: str = "小红马",
+        display_scale: float = 2.0,
+        display_scale_presets: tuple[tuple[str, float], ...] | None = None,
     ) -> None:
         if isinstance(settings_service, QWidget) and parent is None:
             parent = settings_service
@@ -263,7 +290,7 @@ class AiSettingsDialog(PomodoroDialog):
             if settings_service is not None and not isinstance(settings_service, QWidget)
             else None
         )
-        super().__init__(parent, title="AI 设置", minimum_width=500)
+        super().__init__(parent, title="设置", minimum_width=500)
         self.setStyleSheet(AI_SETTINGS_STYLE)
         self.setProperty("surface", "ai-settings")
         self.setProperty("fitToScreen", True)
@@ -279,6 +306,13 @@ class AiSettingsDialog(PomodoroDialog):
         self._thread: QThread | None = None
         self._test_worker: ConnectionTestWorker | None = None
         self._closing = False
+        self._display_scale_presets = display_scale_presets or (
+            ("小 · 125%", 1.25),
+            ("标准 · 200%", 2.0),
+            ("大 · 250%", 2.5),
+            ("超大 · 300%", 3.0),
+        )
+        self._custom_scale_index: int | None = None
 
         root = QVBoxLayout(self)
         # Do not turn the natural height of the scroll area's child into a
@@ -291,10 +325,10 @@ class AiSettingsDialog(PomodoroDialog):
         self.setMinimumHeight(0)
         root.addWidget(
             self.hero(
-                "focus",
-                "CLOUD AI",
-                "AI 连接设置",
-                "把 API Key 保存在系统凭据管理器中，再选择你想使用的云端模型。",
+                "settings",
+                "PREFERENCES",
+                "宠物设置",
+                "在一个地方调整宠物信息、显示大小和 AI 连接。",
             )
         )
 
@@ -325,9 +359,34 @@ class AiSettingsDialog(PomodoroDialog):
         root.addWidget(self.settings_scroll, 1)
         content_root = self.settings_content_layout
 
+        pet_layout = QVBoxLayout()
+        pet_layout.setContentsMargins(0, 0, 0, 0)
+        pet_layout.setSpacing(8)
+        pet_layout.addWidget(_label("宠物", "fieldLabel"))
+
+        name_row, self.pet_name_input = self._line_field(
+            pet_layout, "宠物名称", "给你的桌面宠物起个名字"
+        )
+        del name_row
+        self.pet_name_input.setObjectName("petNameInput")
+        self.pet_name_input.setMaxLength(20)
+
+        size_row = QHBoxLayout()
+        size_row.setSpacing(8)
+        size_row.addWidget(_label("宠物大小", "fieldLabel"), 0)
+        self.pet_size_input = QComboBox()
+        self.pet_size_input.setObjectName("petSizeInput")
+        for label, scale in self._display_scale_presets:
+            self.pet_size_input.addItem(label, scale)
+        size_row.addWidget(self.pet_size_input, 1)
+        pet_layout.addLayout(size_row)
+        content_root.addLayout(pet_layout)
+        self._add_divider(content_root)
+
         general_layout = QVBoxLayout()
         general_layout.setContentsMargins(0, 0, 0, 0)
         general_layout.setSpacing(8)
+        general_layout.addWidget(_label("AI 连接", "fieldLabel"))
 
         self.enabled_check = QCheckBox("启用 AI 聊天")
         self.enabled_checkbox = self.enabled_check
@@ -446,6 +505,7 @@ class AiSettingsDialog(PomodoroDialog):
         button_row.addWidget(self.save_button)
         root.addLayout(button_row)
 
+        self.set_pet_preferences(pet_name, display_scale)
         self._load_values()
 
     @staticmethod
@@ -484,6 +544,33 @@ class AiSettingsDialog(PomodoroDialog):
         self.temperature_input.setValue(values.temperature)
         self._refresh_key_status()
 
+    def set_pet_preferences(self, pet_name: str, display_scale: float) -> None:
+        """Refresh the pet fields from the host window before showing."""
+
+        self.pet_name_input.setText(str(pet_name).strip())
+        if self._custom_scale_index is not None:
+            self.pet_size_input.removeItem(self._custom_scale_index)
+            self._custom_scale_index = None
+
+        index = self.pet_size_input.findData(float(display_scale))
+        if index < 0:
+            self.pet_size_input.addItem(
+                f"自定义 · {round(float(display_scale) * 100)}%",
+                float(display_scale),
+            )
+            index = self.pet_size_input.count() - 1
+            self._custom_scale_index = index
+        self.pet_size_input.setCurrentIndex(index)
+
+    def _collect_pet_preferences(self) -> tuple[str, float]:
+        pet_name = " ".join(self.pet_name_input.text().split()).strip()[:20]
+        if not pet_name:
+            raise ValueError("宠物名称不能为空")
+        scale = self.pet_size_input.currentData()
+        if scale is None:
+            raise ValueError("请选择宠物大小")
+        return pet_name, float(scale)
+
     def _refresh_key_status(self) -> None:
         try:
             present = bool(self.settings_service.get_api_key())
@@ -514,6 +601,7 @@ class AiSettingsDialog(PomodoroDialog):
         """Validate and persist fields, returning the saved model on success."""
 
         try:
+            pet_name, display_scale = self._collect_pet_preferences()
             values = self._collect_settings()
             key = self.api_key_input.text().strip()
             self.settings_service.save(values, api_key=key or None)
@@ -522,6 +610,7 @@ class AiSettingsDialog(PomodoroDialog):
             return None
         self._refresh_key_status()
         self._set_status("设置已保存", success=True)
+        self.pet_settings_saved.emit(pet_name, display_scale)
         self.settings_saved.emit(values)
         self.saved.emit(values)
         return values

@@ -15,11 +15,12 @@ from .client import (
     RequestError,
     ServerError,
 )
-from .model import AiSettings, ChatMessage
+from .model import AiSettings, ChatMessage, ChatResponse
 from .openai_compatible import OpenAICompatibleChatClient, OpenAICompatibleClient
 from .secrets import KeyringSecretStore, MemorySecretStore, SecretStore, SecretStoreError
 from .service import ChatService
 from .settings import AiSettingsService, default_ai_settings_path
+from .tools import ToolCall, ToolResult, ToolSpec
 
 __all__ = [
     "AiSettings",
@@ -29,6 +30,7 @@ __all__ = [
     "ChatClient",
     "ChatClientError",
     "ChatMessage",
+    "ChatResponse",
     "ChatService",
     "ConfigurationError",
     "KeyringSecretStore",
@@ -40,5 +42,8 @@ __all__ = [
     "SecretStore",
     "SecretStoreError",
     "ServerError",
+    "ToolCall",
+    "ToolResult",
+    "ToolSpec",
     "default_ai_settings_path",
 ]

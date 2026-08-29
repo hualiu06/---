@@ -64,6 +64,37 @@ class PixelHeroIcon(QWidget):
         elif self.kind == "warning":
             painter.drawLine(25, 13, 25, 30)
             painter.drawRect(23, 36, 4, 4)
+        elif self.kind == "chat":
+            # One speech bubble with text lines keeps the chat identity clear
+            # at the small, deliberately pixelated hero-icon size.
+            painter.drawRect(10, 14, 30, 23)
+            painter.drawLine(16, 37, 13, 41)
+            painter.drawLine(13, 41, 23, 37)
+            painter.drawLine(17, 21, 33, 21)
+            painter.drawLine(17, 27, 29, 27)
+            painter.drawLine(17, 33, 25, 33)
+        elif self.kind == "settings":
+            # A compact eight-tooth gear, drawn with crisp blocks so it
+            # remains recognizable without relying on a symbol font.
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#fff3e8"))
+            painter.drawRect(21, 9, 8, 7)
+            painter.drawRect(21, 34, 8, 7)
+            painter.drawRect(9, 21, 7, 8)
+            painter.drawRect(34, 21, 7, 8)
+            painter.drawRect(13, 13, 8, 8)
+            painter.drawRect(29, 13, 8, 8)
+            painter.drawRect(13, 29, 8, 8)
+            painter.drawRect(29, 29, 8, 8)
+            painter.drawEllipse(14, 14, 22, 22)
+            painter.setBrush(QColor("#e84f38"))
+            painter.drawEllipse(22, 22, 6, 6)
+        elif self.kind == "growth":
+            painter.drawRect(22, 11, 7, 7)
+            painter.drawRect(18, 18, 15, 7)
+            painter.drawRect(15, 25, 21, 7)
+            painter.drawRect(11, 32, 29, 7)
+            painter.drawLine(25, 13, 25, 36)
         elif self.kind == "history":
             for y in (16, 24, 32):
                 painter.drawRect(13, y, 3, 3)
@@ -297,6 +328,64 @@ class PomodoroSetupDialog(PomodoroDialog):
         input_widget.setSingleStep(5)
         input_widget.setSuffix(" 分钟")
         return input_widget
+
+
+class PetRenameDialog(PomodoroDialog):
+    """Collect a short display name for the desktop pet."""
+
+    def __init__(self, current_name: str, parent=None) -> None:
+        super().__init__(parent, title="给宠物重命名", minimum_width=410)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 22, 22, 20)
+        root.setSpacing(14)
+        root.addWidget(
+            self.hero(
+                "focus",
+                "PET NAME",
+                "给宠物起个名字",
+                "这个名字会显示在聊天入口、聊天回复和桌面提示中。",
+            )
+        )
+
+        content = QFrame()
+        content.setObjectName("contentCard")
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(16, 14, 16, 16)
+        content_layout.setSpacing(8)
+        content_layout.addWidget(_label("宠物名称", "fieldLabel"))
+        self.name_input = QLineEdit(current_name)
+        self.name_input.setPlaceholderText("例如：小红马")
+        self.name_input.setClearButtonEnabled(True)
+        self.name_input.setMaxLength(20)
+        self.name_input.selectAll()
+        content_layout.addWidget(self.name_input)
+        content_layout.addWidget(_label("支持 1—20 个字符，首尾空格会自动去除。", "helperText"))
+        root.addWidget(content)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(9)
+        buttons.addStretch()
+        cancel_button = _button("取消", "secondaryButton")
+        cancel_button.clicked.connect(self.reject)
+        self.save_button = _button("保存名称", "primaryButton")
+        self.save_button.setDefault(True)
+        self.save_button.clicked.connect(self._accept_if_valid)
+        buttons.addWidget(cancel_button)
+        buttons.addWidget(self.save_button)
+        root.addLayout(buttons)
+
+        self.name_input.textChanged.connect(
+            lambda text: self.save_button.setEnabled(bool(text.strip()))
+        )
+
+    @property
+    def pet_name(self) -> str:
+        return self.name_input.text().strip()
+
+    def _accept_if_valid(self) -> None:
+        if self.pet_name:
+            self.accept()
 
 
 class PomodoroStatusDialog(PomodoroDialog):

@@ -107,7 +107,10 @@ class JsonTodoRepository:
     def _write_all(self, records: builtins.list[TodoItem]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         temporary_path = self._path.with_suffix(f"{self._path.suffix}.tmp")
-        payload = [self._serialize(item) for item in records]
+        payload = {
+            "version": 1,
+            "todos": [self._serialize(item) for item in records],
+        }
         temporary_path.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
         )

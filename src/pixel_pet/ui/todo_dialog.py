@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -212,8 +213,12 @@ class TodoItemRow(QFrame):
         self.meta_label.setText("已完成" if item.completed else "待处理")
         value = "true" if item.completed else "false"
         for widget in (self, self.title_label):
-            widget.setProperty("completed", value)
-            _repolish(widget)
+            # Re-polishing an unchanged dynamic property briefly removes the
+            # row's styled background on Windows.  Only refresh the style when
+            # completion actually changes.
+            if widget.property("completed") != value:
+                widget.setProperty("completed", value)
+                _repolish(widget)
         # A strike-through communicates completion without relying only on
         # color, which is useful for low-contrast desktop backgrounds.
         font = self.title_label.font()
@@ -337,7 +342,6 @@ class TodoDialog(PomodoroDialog):
         self._rows_layout.setContentsMargins(0, 0, 4, 0)
         self._rows_layout.setSpacing(8)
         self._scroll_area.setWidget(self._scroll_content)
-        todo_list_layout.addWidget(self._scroll_area)
 
         self.empty_card = QFrame()
         self.empty_card.setObjectName("todoEmptyCard")
@@ -349,7 +353,18 @@ class TodoDialog(PomodoroDialog):
         self.empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         empty_layout.addWidget(self.empty_title)
         empty_layout.addWidget(self.empty_hint)
-        todo_list_layout.addWidget(self.empty_card)
+
+        # The rows and empty message occupy one stable slot.  Keeping them as
+        # sibling widgets and hiding one caused the list card (and sometimes
+        # the whole frameless dialog) to jump while deferred row deletions
+        # were still participating in layout calculations.
+        self._content_stack = QStackedWidget()
+        self._content_stack.setObjectName("todoContentStack")
+        self._content_stack.setMinimumHeight(170)
+        self._content_stack.setMaximumHeight(330)
+        self._content_stack.addWidget(self._scroll_area)
+        self._content_stack.addWidget(self.empty_card)
+        todo_list_layout.addWidget(self._content_stack)
         self.todo_list_card = todo_list_card
         root.addWidget(todo_list_card)
 
@@ -469,19 +484,27 @@ class TodoDialog(PomodoroDialog):
         return items
 
     def _render(self) -> None:
-        self._rows.clear()
+        # Preserve rows which remain visible so a checkbox click can update in
+        # place. Recreating every row with ``deleteLater`` caused a one-frame
+        # loss of its background and hover state.
+        previous_rows = self._rows
+        self._rows = {}
         while self._rows_layout.count():
-            layout_item = self._rows_layout.takeAt(0)
-            widget = layout_item.widget() if layout_item is not None else None
-            if widget is not None:
-                widget.deleteLater()
+            self._rows_layout.takeAt(0)
         visible = self._visible_items()
         for todo_item in visible:
-            row = TodoItemRow(todo_item)
-            row.toggled.connect(self.toggle_todo)
-            row.delete_requested.connect(self.delete_todo)
+            row = previous_rows.pop(todo_item.id, None)
+            if row is None:
+                row = TodoItemRow(todo_item, self._scroll_content)
+                row.toggled.connect(self.toggle_todo)
+                row.delete_requested.connect(self.delete_todo)
+            else:
+                row.set_item(todo_item)
             self._rows[todo_item.id] = row
             self._rows_layout.addWidget(row)
+        for row in previous_rows.values():
+            row.hide()
+            row.deleteLater()
         self._rows_layout.addStretch()
         total = len(self._items)
         completed = sum(item.completed for item in self._items.values())
@@ -499,9 +522,8 @@ class TodoDialog(PomodoroDialog):
                 empty_hint = "完成一项后，它会出现在这里。"
             self.empty_title.setText(empty_title)
             self.empty_hint.setText(empty_hint)
-        self.empty_card.setVisible(not visible)
-        self._scroll_area.setVisible(bool(visible))
-        self.adjustSize()
+        self._content_stack.setCurrentWidget(self._scroll_area if visible else self.empty_card)
+        self.todo_list_card.updateGeometry()
 
     def _emit_created(self, item: TodoItem) -> None:
         self.todo_created.emit(item)

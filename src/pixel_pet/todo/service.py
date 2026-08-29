@@ -6,6 +6,7 @@ import builtins
 from collections.abc import Callable, Iterable
 from datetime import datetime
 
+from pixel_pet.core.events import EventBus, TodoCompleted
 from pixel_pet.todo.model import TodoItem, local_now, new_todo_id
 from pixel_pet.todo.repository import TodoRepository
 
@@ -22,14 +23,20 @@ class TodoService:
         repository: TodoRepository,
         clock: Callable[[], datetime] = local_now,
         id_factory: Callable[[], str] = new_todo_id,
+        event_bus: EventBus | None = None,
     ) -> None:
         self._repository = repository
         self._clock = clock
         self._id_factory = id_factory
+        self._event_bus = event_bus
 
     @property
     def repository(self) -> TodoRepository:
         return self._repository
+
+    @property
+    def event_bus(self) -> EventBus | None:
+        return self._event_bus
 
     def create(self, title: str) -> TodoItem:
         item = TodoItem(id=self._id_factory(), title=title, created_at=self._clock())
@@ -46,9 +53,7 @@ class TodoService:
 
     def toggle(self, todo_id: str) -> TodoItem:
         item = self._require(todo_id)
-        updated = item.with_completed(not item.completed, at=self._clock())
-        self._repository.update(updated)
-        return updated
+        return self.set_completed(todo_id, not item.completed)
 
     def toggle_complete(self, todo_id: str) -> TodoItem:
         """Descriptive alias for :meth:`toggle`."""
@@ -61,6 +66,8 @@ class TodoService:
             return item
         updated = item.with_completed(completed, at=self._clock())
         self._repository.update(updated)
+        if completed and self._event_bus is not None:
+            self._event_bus.publish(TodoCompleted(updated))
         return updated
 
     def delete(self, todo_id: str) -> bool:

@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 
 from pixel_pet.todo.model import TodoItem
@@ -11,6 +12,9 @@ def test_todo_repository_round_trip(tmp_path) -> None:
     item = TodoItem("one", "准备演示", created_at=created_at)
 
     repository.add(item)
+    payload = json.loads((tmp_path / "todos.json").read_text(encoding="utf-8"))
+    assert payload["version"] == 1
+    assert len(payload["todos"]) == 1
     loaded = repository.get("one")
 
     assert loaded == item

@@ -62,6 +62,12 @@ class PetModel:
         if self.state == PetState.DRAGGING:
             self._enter_idle()
 
+    def finish_interaction(self) -> None:
+        """Return to the persistent idle state after a visual reaction ends."""
+
+        if self.state == PetState.INTERACTING:
+            self._enter_idle()
+
     def _enter_idle(self) -> None:
         self.state = PetState.IDLE
         self._state_ticks = 0
